@@ -1,0 +1,204 @@
+#include <Wire.h>
+#include <SoftwareSerial.h>
+#include <math.h>
+const int bluetoothTx = 5; // TX pin of bluetooth
+const int bluetoothRx = 3; // RX pin of bluetooth
+int coordinates = 0;
+SoftwareSerial bluetooth(bluetoothRx, bluetoothTx);
+String Incoming_Value = "";
+char receivedData[20]; // Buffer to store the received data
+int index = 0;         // Index to track the position in the buffer
+// Motor A connections
+const int enA = 9; // PWM pin
+const int in1 = 7;
+const int in2 = 8;
+// Motor B connections
+const int enB = 10; // PWM pin
+const int in3 = 4;
+const int in4 = 2;
+// Motor C connections
+const int enC = 11; // PWM pin
+const int in5 = 13;
+const int in6 = 12;
+// Data Collection Variables
+bool recording = false;
+int datatime = 0;
+String data = "";
+
+void splitString(const String &data, char delimiter, String *result, int size)
+{
+  int startIndex = 0;
+  int endIndex = data.indexOf(delimiter);
+  int index = 0;
+  // Initialize the result array with "0"
+  for (int i = 0; i < size; i++)
+  {
+    result[i] = "-1";
+  }
+  while (endIndex != -1 && index < size)
+  {
+    result[index++] = data.substring(startIndex, endIndex);
+    startIndex = endIndex + 1;
+    endIndex = data.indexOf(delimiter, startIndex);
+  }
+  if (index < size)
+  {
+    result[index] = data.substring(startIndex);
+  }
+}
+
+void set_motor_speed(int en, int in1, int in2, int speed)
+{
+  if (speed > 0)
+  {
+    digitalWrite(in1, HIGH);
+    digitalWrite(in2, LOW);
+    analogWrite(en, speed);
+  }
+  else if (speed < 0)
+  {
+    digitalWrite(in1, LOW);
+    digitalWrite(in2, HIGH);
+    analogWrite(en, -speed);
+  }
+  else
+  {
+    digitalWrite(in1, LOW);
+    digitalWrite(in2, LOW);
+    analogWrite(en, 0);
+  }
+}
+
+void resetI2C()
+{
+  pinMode(SDA, OUTPUT);
+  digitalWrite(SDA, HIGH);  // Release the data line
+  pinMode(SDA, INPUT);      // Return SDA to normal operation
+
+  Wire.end();   // End the I2C session
+  Wire.begin(); // Reinitialize I2C
+  delay(10);    // Short delay to stabilize communication
+}
+
+void setup()
+{
+  pinMode(enA, OUTPUT);
+  pinMode(in1, OUTPUT);
+  pinMode(in2, OUTPUT);
+  pinMode(enB, OUTPUT);
+  pinMode(in3, OUTPUT);
+  pinMode(in4, OUTPUT);
+  pinMode(enC, OUTPUT);
+  pinMode(in5, OUTPUT);
+  pinMode(in6, OUTPUT);
+
+  bluetooth.begin(9600);
+
+  Wire.begin();
+  Wire.setClock(50000);
+
+  Serial.begin(9600);
+  Serial.println("Start");
+}
+void loop()
+{ 
+  int height = 0;
+  //Read CMD from BT and excute command
+  if (bluetooth.available())
+  {
+    Incoming_Value = bluetooth.readStringUntil('\n');
+    //Serial.println(Incoming_Value);
+    const int size = 4;
+    String result[size];
+    splitString(Incoming_Value, ':', result, size);
+    String recordingAction = result[3];
+    int angle = result[0].toInt();
+    int strength = result[1].toInt();
+    height = result[2].toInt();
+
+    //Sent recording command to sensor
+    if (recordingAction == "1" || recordingAction == "2")
+    {
+      Wire.beginTransmission(8);
+      recording = recordingAction == "1";
+      if (recordingAction == "2"){
+        recordingAction = "0";
+      }
+      Wire.write(recordingAction.charAt(0));
+      delay(150);
+      int errorCode = Wire.endTransmission();
+      if (errorCode != 0)
+      {
+        resetI2C();
+      }
+    }
+    
+    //processing boat control command
+    
+    angle = (angle + 270) % 360;
+    float angle_rad = angle * (PI / 180.0);
+    float X = strength * cos(angle_rad);
+    float Y = strength * sin(angle_rad);
+    float leftMotor = Y + X;
+    float rightMotor = Y - X;
+    leftMotor = constrain(leftMotor, -255, 255);
+    rightMotor = constrain(rightMotor, -255, 255);
+    if (leftMotor < 75 && leftMotor > -75)
+      leftMotor = 0;
+    if (rightMotor < 75 && rightMotor > -75)
+      rightMotor = 0;
+
+    
+    set_motor_speed(enA, in1, in2, leftMotor);
+    set_motor_speed(enB, in3, in4, rightMotor);
+    if (height == 1) { set_motor_speed(enC, in5, in6, 255);delay(100);}
+    else if (height == 2) { set_motor_speed(enC, in5, in6, -255);delay(100);}
+    else { set_motor_speed(enC, in5, in6, 0);}
+  } else {
+    set_motor_speed(enC, in5, in6, 0);
+    set_motor_speed(enB, in3, in4, 0);
+    set_motor_speed(enA, in1, in2, 0);
+  }
+  // Wait until data is available or the timeout period elapses
+  // Continuously request data and send to BT
+  if (datatime > 10 && recording)
+  {
+    datatime = 0;
+    while (Wire.available()) {
+      Wire.read(); // Discard or process each byte in the buffer
+      }
+    
+    Wire.requestFrom(8, 12); // Request 12 bytes (3 floats, each 4 bytes)
+    data = "";
+    delay(50); 
+    float receivedData[3]; // Array to store the received floats
+    if (Wire.available() >= 12)
+    { // Ensure 12 bytes are available before send tp bt
+      for (int i = 0; i < 3; i++)
+      {
+        uint8_t bytes[4]; // Temporary storage for each float's 4 bytes
+        for (int j = 0; j < 4; j++)
+        {
+          bytes[j] = Wire.read(); // Read each byte
+        }
+        // Combine the 4 bytes into a single float
+        memcpy(&receivedData[i], bytes, sizeof(float));
+      }
+      receivedData[2]=10.0 + receivedData[2]/1000;//DO normalized for plotting
+     //Filters glitchy data
+      //if (0<(int)receivedData[0] && (int)receivedData[0]<10 && 10<(int)receivedData[1] && (int)receivedData[1]<35 && 2<(int)receivedData[2] && (int)receivedData[2]<9){
+        data = "0000"+String(receivedData[0]) + ":" + String(receivedData[1]) + ":" + String(receivedData[2]); //?can send string/float? only used for bytes
+        delay(25);
+          bluetooth.println(data);
+          //Serial.println(data);
+          //}
+    }
+  }
+  delay(50); // Adjust request frequency as needed
+  // Check for user input to stop data
+ 
+  if (recording)
+  {
+    datatime = datatime + 1;
+  }
+}
